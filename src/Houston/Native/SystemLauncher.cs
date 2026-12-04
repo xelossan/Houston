@@ -15,7 +15,7 @@ internal sealed record StartedProcess(int Pid, SafeProcessHandle Handle, bool As
 /// <summary>
 /// Starts Apollo as SYSTEM in the user's session, as Apollo's own service does, so that it can
 /// capture the secure desktop (UAC prompts, the lock screen) and type into it. An elevated process
-/// may borrow the token of its session's winlogon.exe for that; no service or helper tool is needed.
+/// may start it as a child of its session's winlogon.exe for that; no service or helper tool is needed.
 /// </summary>
 internal static class SystemLauncher {
     /// <summary>Houston started with this argument and a process id asks that Apollo process to quit.</summary>
@@ -45,23 +45,48 @@ internal static class SystemLauncher {
         return new StartedProcess(process.Id, handle, AsSystem: false);
     }
 
+    /// <summary>
+    /// Starts a process as a child of this session's winlogon.exe, from which it inherits the SYSTEM
+    /// token and, unlike from Houston, no job object. Apollo starts the browser and its apps with
+    /// CREATE_BREAKAWAY_FROM_JOB, which fails with "access denied" inside a job that does not allow it,
+    /// such as the one Task Scheduler runs Houston in, or the one the Secondary Logon service would add.
+    /// </summary>
     public static StartedProcess StartAsSystem(string exe, string arguments, string directory)
     {
-        using var token = SystemToken();
+        using var parent = Winlogon();
+        using var token = SystemToken(parent);
 
         if (!CreateEnvironmentBlock(out var environment, token, false)) throw new Win32Exception();
+
+        var size = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+        var attributes = Marshal.AllocHGlobal(size);
+        var parentValue = Marshal.AllocHGlobal(IntPtr.Size);
+        var initialized = false;
         try {
-            // CreateProcessWithTokenW always gives a console program a new console: this keeps it hidden
-            var startup = new STARTUPINFO {
-                cb = Marshal.SizeOf<STARTUPINFO>(),
-                lpDesktop = @"winsta0\default",
-                dwFlags = STARTF_USESHOWWINDOW,
-                wShowWindow = SW_HIDE
+            if (!InitializeProcThreadAttributeList(attributes, 1, 0, ref size)) throw new Win32Exception();
+            initialized = true;
+
+            Marshal.WriteIntPtr(parentValue, parent.DangerousGetHandle());
+            if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, parentValue, IntPtr.Size, IntPtr.Zero, IntPtr.Zero)) {
+                throw new Win32Exception();
+            }
+
+            // a console of its own, hidden: Apollo restarts itself only when it has a console
+            var startup = new STARTUPINFOEX {
+                StartupInfo = new STARTUPINFO {
+                    cb = Marshal.SizeOf<STARTUPINFOEX>(),
+                    lpDesktop = @"winsta0\default",
+                    dwFlags = STARTF_USESHOWWINDOW,
+                    wShowWindow = SW_HIDE
+                },
+                lpAttributeList = attributes
             };
 
             var text = $"{CommandLine.Quote(exe)} {arguments}";
             var commandLine = new StringBuilder(text, text.Length + 1);
-            if (!CreateProcessWithTokenW(token, 0, exe, commandLine, CREATE_UNICODE_ENVIRONMENT, environment, directory, ref startup, out var info)) {
+            if (!CreateProcess(exe, commandLine, IntPtr.Zero, IntPtr.Zero, false, EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+                    environment, directory, ref startup, out var info)) {
                 throw new Win32Exception();
             }
 
@@ -69,12 +94,15 @@ internal static class SystemLauncher {
             return new StartedProcess(info.dwProcessId, new SafeProcessHandle(info.hProcess, ownsHandle: true), AsSystem: true);
         }
         finally {
+            if (initialized) DeleteProcThreadAttributeList(attributes);
+            Marshal.FreeHGlobal(parentValue);
+            Marshal.FreeHGlobal(attributes);
             DestroyEnvironmentBlock(environment);
         }
     }
 
-    /// <summary>A primary SYSTEM token in Houston's own session, copied from that session's winlogon.exe.</summary>
-    private static SafeAccessTokenHandle SystemToken()
+    /// <summary>The winlogon.exe of Houston's own session, opened for starting children of it.</summary>
+    private static SafeProcessHandle Winlogon()
     {
         int session;
         using (var self = Process.GetCurrentProcess()) session = self.SessionId;
@@ -84,25 +112,26 @@ internal static class SystemLauncher {
             using (winlogon) {
                 if (winlogon.SessionId != session) continue;
 
-                using var process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, winlogon.Id);
-                if (process.IsInvalid) {
-                    failure = new Win32Exception();
-                    continue;
-                }
+                var process = OpenProcess(PROCESS_CREATE_PROCESS | PROCESS_QUERY_LIMITED_INFORMATION, false, winlogon.Id);
+                if (!process.IsInvalid) return process;
 
-                if (!OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, out var token)) {
-                    failure = new Win32Exception();
-                    continue;
-                }
-
-                using (token) {
-                    if (DuplicateTokenEx(token, TOKEN_ALL_ACCESS, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out var primary)) return primary;
-                    failure = new Win32Exception();
-                }
+                failure = new Win32Exception();
+                process.Dispose();
             }
         }
 
         throw failure ?? new InvalidOperationException("The winlogon.exe of this session was not found.");
+    }
+
+    /// <summary>A primary copy of winlogon's SYSTEM token, for SYSTEM's environment variables.</summary>
+    private static SafeAccessTokenHandle SystemToken(SafeProcessHandle winlogon)
+    {
+        if (!OpenProcessToken(winlogon, TOKEN_DUPLICATE | TOKEN_QUERY, out var token)) throw new Win32Exception();
+
+        using (token) {
+            if (!DuplicateTokenEx(token, TOKEN_ALL_ACCESS, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out var primary)) throw new Win32Exception();
+            return primary;
+        }
     }
 
     /// <summary>

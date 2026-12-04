@@ -54,10 +54,16 @@ way are listed as well.
 ## How it works
 
 - **SYSTEM rights.** Apollo needs to run as SYSTEM in the user's session to capture UAC prompts and
-  the lock screen. Houston, which runs as administrator, starts it with a copy of the token of the
-  session's `winlogon.exe` (`CreateProcessWithTokenW`), as Apollo's service does with its own. No
+  the lock screen. Houston, which runs as administrator, starts it as a child of the session's
+  `winlogon.exe` (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), so it inherits winlogon's SYSTEM token,
+  and no job object: Apollo starts the browser and apps with `CREATE_BREAKAWAY_FROM_JOB`, which
+  fails inside a job that does not allow it, such as the one Task Scheduler runs Houston in. No
   PsExec or other helper is needed. Should that fail, Apollo is started as administrator and the
   card says so.
+- **Web UIs.** Apollo's login cookie belongs to a host name whatever the port, so two web UIs open
+  at `localhost` log each other out. Houston opens the main instance at `localhost` and each
+  additional one at a loopback address of its own (`127.0.0.2` for `sunshine_2.conf`…); the
+  browser asks once to accept each one's certificate. Apollo's own tray icon still opens `localhost`.
 - **Administrator rights without prompts.** Houston registers a scheduled task, `Houston`, that
   starts it elevated: at sign-in, and whenever Houston is opened from the Start menu (a Houston
   started without elevation hands over to the task). Windows asks only the first time.

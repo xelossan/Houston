@@ -45,16 +45,20 @@ internal static class NativeMethods {
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr handle);
 
-    // starting a process with another token
+    // starting a process as a child of another one
 
+    public const uint PROCESS_CREATE_PROCESS = 0x0080;
     public const uint TOKEN_DUPLICATE = 0x0002;
     public const uint TOKEN_QUERY = 0x0008;
     public const uint TOKEN_ALL_ACCESS = 0x000F01FF;
     public const int SecurityImpersonation = 2;
     public const int TokenPrimary = 1;
+    public const uint CREATE_NEW_CONSOLE = 0x00000010;
     public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    public const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     public const int STARTF_USESHOWWINDOW = 0x00000001;
     public const short SW_HIDE = 0;
+    public static readonly IntPtr PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = 0x00020000;
 
     [DllImport("advapi32.dll", SetLastError = true)]
     public static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
@@ -98,9 +102,24 @@ internal static class NativeMethods {
         public int dwThreadId;
     }
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern bool CreateProcessWithTokenW(SafeAccessTokenHandle token, uint logonFlags, string? applicationName, StringBuilder commandLine,
-        uint creationFlags, IntPtr environment, string? currentDirectory, ref STARTUPINFO startupInfo, out PROCESS_INFORMATION processInformation);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFOEX {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previousValue, IntPtr returnSize);
+
+    [DllImport("kernel32.dll")]
+    public static extern void DeleteProcThreadAttributeList(IntPtr list);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CreateProcessW")]
+    public static extern bool CreateProcess(string? applicationName, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles,
+        uint creationFlags, IntPtr environment, string? currentDirectory, ref STARTUPINFOEX startupInfo, out PROCESS_INFORMATION processInformation);
 
     // windows
 
