@@ -74,6 +74,17 @@ public static partial class InstancePlanner {
         return match.Success && int.TryParse(match.Groups[1].Value, CultureInfo.InvariantCulture, out var number) ? number : null;
     }
 
+    /// <summary>
+    /// The host name a browser should use for an instance's web UI. Apollo's login cookie belongs to
+    /// a host name, whatever the port, so two instances opened at the same host log each other out.
+    /// The main instance stays at localhost; every additional one gets a loopback address of its own.
+    /// </summary>
+    public static string WebHost(bool isMain, string configFileName, int port) =>
+        isMain ? "localhost"
+        : NumberOf(configFileName) is >= 2 and <= 254 and var number ? $"127.0.0.{number}"
+        // configurations not named sunshine_N.conf: a separate range, told apart by their port
+        : $"127.0.1.{port / Ports.Spacing % 254 + 1}";
+
     /// <summary>The lowest instance number from 2 up that no sunshine_N.conf uses yet.</summary>
     public static int NextNumber(IEnumerable<string> configFileNames)
     {

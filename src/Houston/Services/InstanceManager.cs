@@ -47,7 +47,8 @@ internal sealed class Instance(string key, bool isService, string configPath) {
     public bool Busy { get; set; }
 
     public bool IsUp => Status is InstanceStatus.Running or InstanceStatus.Starting;
-    public string WebAddress => $"https://localhost:{Port + 1}";
+    /// <summary>The web UI, at a host name of this instance's own (see <see cref="InstancePlanner.WebHost"/>).</summary>
+    public string WebAddress => $"https://{InstancePlanner.WebHost(IsService, FileName, Port)}:{Port + 1}";
 
     internal Supervisor Supervisor { get; } = new();
     internal SafeProcessHandle? Handle { get; set; }

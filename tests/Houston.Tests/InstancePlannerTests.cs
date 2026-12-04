@@ -14,6 +14,17 @@ public class InstancePlannerTests {
         Assert.False(InstancePlanner.IsExtraConfig("sunshine_state_2.json"));
     }
 
+    [Theory]
+    [InlineData(true, "sunshine.conf", 47989, "localhost")]
+    [InlineData(false, "sunshine_2.conf", 48989, "127.0.0.2")]
+    [InlineData(false, "sunshine_3.conf", 49989, "127.0.0.3")]
+    [InlineData(false, "sunshine_tablet.conf", 48989, "127.0.1.49")]
+    [InlineData(false, "sunshine_300.conf", 48989, "127.0.1.49")]
+    public void EveryInstanceGetsAWebHostOfItsOwn(bool isMain, string fileName, int port, string expected)
+    {
+        Assert.Equal(expected, InstancePlanner.WebHost(isMain, fileName, port));
+    }
+
     [Fact]
     public void NextNumberFillsTheFirstGap()
     {
