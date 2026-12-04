@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Houston.Core/Houston.Core.csproj" />
+    <Project Path="src/Houston/Houston.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Houston.Tests/Houston.Tests.csproj" />
+  </Folder>
+</Solution>

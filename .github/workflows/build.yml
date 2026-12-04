@@ -1,0 +1,99 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Test
+        run: dotnet test -c Release
+
+      # a tag v1.2.3 builds version 1.2.3; anything else keeps the version from the project file
+      - name: Pick version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+            "args=-p:Version=$version" >> $env:GITHUB_OUTPUT
+          }
+          else {
+            $version = (Select-Xml -Path src/Houston/Houston.csproj -XPath '//Version').Node.InnerText
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      # one self-contained file that runs without .NET installed
+      - name: Publish standalone
+        run: >
+          dotnet publish src/Houston -c Release -r win-x64 --self-contained
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none -o out/standalone ${{ steps.version.outputs.args }}
+
+      # small single file for machines that already have the .NET 10 Desktop Runtime; the installer carries this one
+      - name: Publish framework-dependent
+        run: >
+          dotnet publish src/Houston -c Release -r win-x64 --no-self-contained
+          -p:PublishSingleFile=true -p:DebugType=none -o out/runtime ${{ steps.version.outputs.args }}
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item out/standalone/Houston.exe dist/Houston-win-x64.exe
+          Copy-Item out/runtime/Houston.exe dist/Houston-win-x64-needs-dotnet10.exe
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" | Select-Object -First 1 -ExpandProperty FullName
+          }
+          & $iscc "/DAppVersion=${{ steps.version.outputs.version }}" "/DSourceExe=$PWD\out\runtime\Houston.exe" "/DOutputDir=$PWD\dist" installer\Houston.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # attached to the release, from where the winget source fetches it (deploy/winget-source)
+      - name: Write winget manifest
+        shell: pwsh
+        run: >
+          deploy/winget-source/New-Manifest.ps1 -Version ${{ steps.version.outputs.version }}
+          -InstallerPath dist/Houston-setup-x64.exe -OutFile dist/xelossan.Houston.yaml
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Houston
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Houston
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Houston $GITHUB_REF_NAME" --generate-notes
