@@ -11,7 +11,9 @@ internal static class Network {
     {
         try {
             return NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel))
+                .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                            // a device's USB tethering has a gateway too, but reaches only that device
+                            && !UsbNetwork.IsTethering(n))
                 .Select(n => n.GetIPProperties())
                 // the adapter with a default gateway is the one on the real network, not a virtual switch
                 .OrderByDescending(p => p.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)))
@@ -24,6 +26,9 @@ internal static class Network {
             return null;
         }
     }
+
+    /// <summary>How Artemis is told the PC: the address, and the port unless it is Apollo's default.</summary>
+    public static string WithPort(string host, int port) => port == Ports.Default ? host : $"{host}:{port}";
 
     /// <summary>Whether something already listens on any of the ports an instance at <paramref name="port"/> would use.</summary>
     public static bool PortsFree(int port)

@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.ServiceProcess;
 using System.Windows.Threading;
@@ -14,6 +15,23 @@ internal enum InstanceStatus {
     Running,
     Stopping
 }
+
+internal enum UsbState {
+    /// <summary>Plugged in, and the device answers.</summary>
+    Connected,
+
+    /// <summary>Not plugged in, or USB tethering is off.</summary>
+    Unplugged,
+
+    /// <summary>Plugged in, but the device does not answer.</summary>
+    NotAnswering,
+
+    /// <summary>Finding out which network the device uses now.</summary>
+    Checking
+}
+
+/// <summary>How an instance reached only through a device's USB tethering is doing.</summary>
+internal sealed record UsbLinkStatus(string AdapterName, string Address, UsbState State);
 
 /// <summary>An Apollo instance: the main one, run by Apollo's own service, or an additional one, run by Houston.</summary>
 internal sealed class Instance(string key, bool isService, string configPath) {
@@ -46,6 +64,9 @@ internal sealed class Instance(string key, bool isService, string configPath) {
     /// <summary>A start or stop is under way.</summary>
     public bool Busy { get; set; }
 
+    /// <summary>The USB tethering this instance alone is reached through, or null when through any network.</summary>
+    public UsbLinkStatus? Usb { get; set; }
+
     public bool IsUp => Status is InstanceStatus.Running or InstanceStatus.Starting;
     /// <summary>The web UI, at a host name of this instance's own (see <see cref="InstancePlanner.WebHost"/>).</summary>
     public string WebAddress => $"https://{InstancePlanner.WebHost(IsService, FileName, Port)}:{Port + 1}";
@@ -73,10 +94,31 @@ internal sealed class InstanceManager : IDisposable {
 
     private readonly SettingsStore _store = new(Path.Combine(DataDirectory, "settings.json"));
     private readonly DispatcherTimer _timer;
+    private readonly DispatcherTimer _usbTimer;
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
     private readonly List<Instance> _instances = [];
     private readonly HashSet<int> _reportedUnknown = [];
     private ServiceController? _service;
+
+    // per instance key: the firewall state last set ("" for open), so that it is set only on a change
+    private readonly Dictionary<string, string> _firewall = [];
+
+    // per USB adapter key
+    private readonly Dictionary<string, UsbState> _usbStates = [];
+    private readonly Dictionary<string, DateTime> _usbSilentSince = [];
+    private readonly Dictionary<string, DateTime> _usbRelearned = [];
+    private readonly Dictionary<string, string> _usbErrors = [];
+    private bool _usbChecking;
+    private bool _usbCheckAgain;
+
+    /// <summary>
+    /// How long a plugged-in device may not answer before Houston looks for its network anew. Counted
+    /// in time, not in checks: a change of address brings several checks within a few seconds.
+    /// </summary>
+    private static readonly TimeSpan UsbSilenceBeforeRelearn = TimeSpan.FromSeconds(45);
+
+    private static readonly TimeSpan UsbRelearnInterval = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan UsbLeaseTimeout = TimeSpan.FromSeconds(20);
 
     public InstanceManager()
     {
@@ -86,6 +128,9 @@ internal sealed class InstanceManager : IDisposable {
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
         _timer.Tick += (_, _) => Scan();
+
+        _usbTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        _usbTimer.Tick += (_, _) => _ = CheckUsb();
     }
 
     public ApolloInstall Apollo { get; }
@@ -113,6 +158,8 @@ internal sealed class InstanceManager : IDisposable {
         Scan();
 
         _timer.Start();
+        _usbTimer.Start();
+        _ = CheckUsb();
     }
 
     public void Start(Instance instance)
@@ -180,7 +227,7 @@ internal sealed class InstanceManager : IDisposable {
         if (instance.IsService) return;
 
         instance.AutoStart = autoStart;
-        Settings.Instances[instance.Key] = new InstanceSettings { AutoStart = autoStart };
+        Settings.For(instance.Key).AutoStart = autoStart;
         Save();
         Changed?.Invoke();
     }
@@ -266,7 +313,16 @@ internal sealed class InstanceManager : IDisposable {
         }
 
         Settings.Instances.Remove(instance.Key);
+        foreach (var unused in Settings.DropUnusedUsbAdapters()) await ReleaseUsb(unused);
         Save();
+        try {
+            Firewall.Lift(instance.FileName);
+        }
+        catch (Exception e) {
+            Log.Write($"Removing the firewall rules of {instance.FileName} failed", e);
+        }
+
+        _firewall.Remove(instance.Key);
         Log.Write($"Removed the instance {instance.Name} ({instance.FileName})");
 
         Untrack(instance);
@@ -291,6 +347,8 @@ internal sealed class InstanceManager : IDisposable {
         }
 
         SyncInstances();
+        ApplyFirewall();
+        UpdateUsb();
 
         List<ApolloProcess> processes;
         try {
@@ -539,10 +597,258 @@ internal sealed class InstanceManager : IDisposable {
         }
     }
 
+    // USB tethering
+
+    /// <summary>The USB tethering adapters present now.</summary>
+    public List<UsbAdapter> UsbAdapters() => UsbNetwork.Adapters();
+
+    /// <summary>The USB tethering an instance is reached through, as set, or null.</summary>
+    public UsbAdapterSettings? UsbOf(Instance instance) => Settings.UsbOf(instance.Key);
+
+    /// <summary>The USB adapters set for some instance.</summary>
+    public IReadOnlyCollection<UsbAdapterSettings> PinnedUsbAdapters => Settings.UsbAdapters.Values;
+
+    /// <summary>The instances reached through a USB adapter.</summary>
+    public IEnumerable<Instance> UsingUsb(string adapterId) =>
+        _instances.Where(i => Settings.UsbOf(i.Key) is { } usb && string.Equals(usb.Id, adapterId, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Makes an instance reachable only through a device's USB tethering, or through any network
+    /// again (<paramref name="adapter"/> null). The PC keeps the address the device gave it on that
+    /// adapter, and the firewall closes the instance's ports on every other address.
+    /// </summary>
+    public async Task SetUsb(Instance instance, UsbAdapter? adapter)
+    {
+        if (adapter != null) {
+            var key = HoustonSettings.AdapterKey(adapter.Id);
+            if (!Settings.UsbAdapters.ContainsKey(key)) {
+                var pinned = await PinNew(adapter);
+                Settings.UsbAdapters[key] = pinned;
+                _usbStates[key] = UsbState.Connected;
+                Log.Write($"{adapter.Name}: this PC keeps the address {pinned.Address} on it (the device is at {pinned.Device})");
+            }
+
+            Settings.For(instance.Key).UsbAdapter = key;
+            Log.Write($"{instance.Name}: reached only through USB, at {Settings.UsbAdapters[key].Address}");
+        }
+        else if (Settings.Instances.TryGetValue(instance.Key, out var settings) && settings.UsbAdapter != null) {
+            settings.UsbAdapter = null;
+            Log.Write($"{instance.Name}: reached through any network again");
+        }
+
+        foreach (var unused in Settings.DropUnusedUsbAdapters()) await ReleaseUsb(unused);
+        Save();
+
+        ApplyFirewall();
+        UpdateUsb();
+        Changed?.Invoke();
+        _ = CheckUsb();
+    }
+
+    /// <summary>Fixes the address a device gave this PC on its USB tethering.</summary>
+    private static async Task<UsbAdapterSettings> PinNew(UsbAdapter adapter)
+    {
+        var leased = adapter.Dhcp ? adapter : null;
+        if (leased is not { Address: not null, Device: not null }) {
+            // set by hand before, or no address yet: ask the device for one, but keep an address
+            // set by hand if it is on the device's network (it may be the one entered in Artemis)
+            leased = await UsbNetwork.Relearn(adapter.Id, UsbLeaseTimeout);
+        }
+
+        if (leased is not { Address: { } leasedAddress, Device: { } device }) {
+            if (!adapter.Dhcp && adapter.Address != null && UsbNetwork.Find(adapter.Id) is { } again) {
+                await Task.Run(() => UsbNetwork.Pin(again, adapter.Address.ToString(), adapter.PrefixLength));
+            }
+
+            throw new InvalidOperationException($"The device has not given this PC an address on {adapter.Name}. " +
+                                                "Turn on USB tethering on it, wait a moment and try again.");
+        }
+
+        var address = !adapter.Dhcp && adapter.Address != null && UsbLink.SameNetwork(adapter.Address, leasedAddress, leased.PrefixLength)
+            ? adapter.Address
+            : leasedAddress;
+
+        var pinned = new UsbAdapterSettings {
+            Id = HoustonSettings.AdapterKey(adapter.Id),
+            Name = adapter.Name,
+            Address = address.ToString(),
+            PrefixLength = leased.PrefixLength,
+            Device = device.ToString()
+        };
+        await Task.Run(() => UsbNetwork.Pin(leased, pinned.Address, pinned.PrefixLength));
+        return pinned;
+    }
+
+    private static async Task ReleaseUsb(UsbAdapterSettings adapter)
+    {
+        try {
+            await Task.Run(() => UsbNetwork.Unpin(adapter.Id));
+            Log.Write($"{adapter.Name}: takes its address from the device again");
+        }
+        catch (Exception e) {
+            Log.Write($"{adapter.Name}: letting it take its address from the device again failed", e);
+        }
+    }
+
+    /// <summary>Sets the firewall rules of the instances whose USB setting or port changed.</summary>
+    private void ApplyFirewall()
+    {
+        foreach (var instance in _instances) {
+            var usb = Settings.UsbOf(instance.Key);
+            var wanted = usb == null ? "" : $"{instance.Port}|{usb.Address}";
+            if (_firewall.TryGetValue(instance.Key, out var applied) && applied == wanted) continue;
+
+            // set even when it fails, so that it is not tried every scan; tried again on the next change
+            _firewall[instance.Key] = wanted;
+            try {
+                if (usb == null) {
+                    Firewall.Lift(instance.FileName);
+                }
+                else {
+                    Firewall.Restrict(instance.FileName, instance.Name, instance.Port, IPAddress.Parse(usb.Address));
+                    Log.Write($"{instance.Name}: ports {UsbLink.PortRange(instance.Port)} closed on every address but {usb.Address}");
+                }
+            }
+            catch (Exception e) {
+                Log.Write($"{instance.Name}: setting the firewall failed", e);
+                if (usb != null) instance.Problem = $"The firewall could not be set, so devices may still reach this instance over Wi-Fi: {e.Message}";
+            }
+        }
+    }
+
+    private void UpdateUsb()
+    {
+        foreach (var instance in _instances) {
+            instance.Usb = Settings.UsbOf(instance.Key) is { } usb
+                ? new UsbLinkStatus(usb.Name, usb.Address, _usbStates.GetValueOrDefault(usb.Id, UsbState.Unplugged))
+                : null;
+        }
+    }
+
+    /// <summary>
+    /// Looks at every USB adapter set for an instance: whether it is plugged in, still has its
+    /// address, and whether the device answers. A device that stops answering may have moved its
+    /// tethering to another network (Android picks one when tethering is turned on); Houston then
+    /// lets the adapter ask the device for an address, to learn it.
+    /// </summary>
+    private async Task CheckUsb()
+    {
+        if (_usbChecking) {
+            _usbCheckAgain = true;
+            return;
+        }
+
+        if (Settings.UsbAdapters.Count == 0) return;
+
+        _usbChecking = true;
+        try {
+            do {
+                _usbCheckAgain = false;
+                var present = await Task.Run(UsbNetwork.Adapters);
+                foreach (var pinned in Settings.UsbAdapters.Values.ToList()) {
+                    try {
+                        await CheckUsb(pinned, present.FirstOrDefault(a => HoustonSettings.AdapterKey(a.Id) == pinned.Id));
+                        _usbErrors.Remove(pinned.Id);
+                    }
+                    catch (Exception e) {
+                        // logged once until it changes, as this runs every few seconds
+                        if (!_usbErrors.TryGetValue(pinned.Id, out var last) || last != e.Message) Log.Write($"{pinned.Name}: checking USB tethering failed", e);
+                        _usbErrors[pinned.Id] = e.Message;
+                    }
+                }
+            } while (_usbCheckAgain);
+        }
+        finally {
+            _usbChecking = false;
+            UpdateUsb();
+            Changed?.Invoke();
+        }
+    }
+
+    private async Task CheckUsb(UsbAdapterSettings pinned, UsbAdapter? adapter)
+    {
+        var id = pinned.Id;
+        if (adapter is not { Up: true }) {
+            _usbStates[id] = UsbState.Unplugged;
+            _usbSilentSince.Remove(id);
+            return;
+        }
+
+        if (adapter.Dhcp) {
+            // Windows took the address from the device again; keep ours if the network is the same
+            if (adapter.Address == null || adapter.Device == null) {
+                _usbStates[id] = UsbState.Checking;
+                return;
+            }
+
+            await Settle(pinned, adapter);
+            return;
+        }
+
+        if (adapter.Address?.ToString() != pinned.Address) {
+            Log.Write($"{pinned.Name}: had the address {adapter.Address?.ToString() ?? "none"}; setting {pinned.Address} again");
+            await Task.Run(() => UsbNetwork.Pin(adapter, pinned.Address, pinned.PrefixLength));
+            return;
+        }
+
+        if (await UsbNetwork.Answers(pinned.Device)) {
+            _usbStates[id] = UsbState.Connected;
+            _usbSilentSince.Remove(id);
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        if (!_usbSilentSince.TryGetValue(id, out var silentSince)) _usbSilentSince[id] = silentSince = now;
+        _usbStates[id] = UsbState.NotAnswering;
+        if (now - silentSince < UsbSilenceBeforeRelearn) return;
+        if (_usbRelearned.TryGetValue(id, out var last) && DateTime.UtcNow - last < UsbRelearnInterval) return;
+
+        _usbRelearned[id] = DateTime.UtcNow;
+        _usbStates[id] = UsbState.Checking;
+        UpdateUsb();
+        Changed?.Invoke();
+        Log.Write($"{pinned.Name}: the device does not answer at {pinned.Device}; asking it for an address to learn its network");
+
+        var leased = await UsbNetwork.Relearn(id, UsbLeaseTimeout);
+        if (leased?.Address != null && leased.Device != null) {
+            await Settle(pinned, leased);
+            return;
+        }
+
+        Log.Write($"{pinned.Name}: the device gave no address; keeping {pinned.Address}");
+        if (UsbNetwork.Find(id) is { } again) await Task.Run(() => UsbNetwork.Pin(again, pinned.Address, pinned.PrefixLength));
+        _usbStates[id] = UsbState.NotAnswering;
+    }
+
+    /// <summary>
+    /// The adapter got an address from the device: fixes the address Houston keeps if it is on the
+    /// same network, or else the new one, and tells the instances using it.
+    /// </summary>
+    private async Task Settle(UsbAdapterSettings pinned, UsbAdapter leased)
+    {
+        pinned.Name = leased.Name;
+        pinned.Device = leased.Device!.ToString();
+        if (!UsbLink.SameNetwork(IPAddress.Parse(pinned.Address), leased.Address!, leased.PrefixLength)) {
+            Log.Write($"{pinned.Name}: the device moved its USB network; this PC is now at {leased.Address} instead of {pinned.Address}");
+            pinned.Address = leased.Address!.ToString();
+            pinned.PrefixLength = leased.PrefixLength;
+            foreach (var instance in UsingUsb(pinned.Id)) {
+                instance.Problem = $"The device moved its USB network: in Artemis, add this PC again as {Network.WithPort(pinned.Address, instance.Port)}.";
+            }
+        }
+
+        await Task.Run(() => UsbNetwork.Pin(leased, pinned.Address, pinned.PrefixLength));
+        _usbStates[pinned.Id] = UsbState.Connected;
+        _usbSilentSince.Remove(pinned.Id);
+        Save();
+        ApplyFirewall();
+    }
+
     private void OnNetworkChanged(object? sender, EventArgs e) =>
         _dispatcher.BeginInvoke(() => {
             LanAddress = Network.LanAddress();
             Changed?.Invoke();
+            _ = CheckUsb();
         });
 
     private void Save()
@@ -559,6 +865,7 @@ internal sealed class InstanceManager : IDisposable {
     public void Dispose()
     {
         _timer.Stop();
+        _usbTimer.Stop();
         NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
         foreach (var instance in _instances) Untrack(instance);
         _service?.Dispose();

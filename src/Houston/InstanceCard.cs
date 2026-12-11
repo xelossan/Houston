@@ -19,6 +19,7 @@ internal sealed class InstanceCard : Border {
     private readonly TextBlock _state = new() { Opacity = 0.8, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
     private readonly TextBlock _problem = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0), Foreground = Ui.ProblemBrush };
     private readonly TextBlock _address = new() { VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _usb = new() { Opacity = 0.8, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
     private readonly CheckBox _autoStart = new() { Content = "Start with Houston", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button _startStop = new() { MinWidth = 80 };
     private readonly Button _restart = new() { Content = "Restart", Margin = new Thickness(8, 0, 0, 0) };
@@ -67,6 +68,7 @@ internal sealed class InstanceCard : Border {
         text.Children.Add(_state);
         text.Children.Add(_problem);
         text.Children.Add(address);
+        text.Children.Add(_usb);
         if (!instance.IsService) text.Children.Add(_autoStart);
 
         _more.Margin = new Thickness(8, 0, 0, 0);
@@ -115,9 +117,25 @@ internal sealed class InstanceCard : Border {
         _problem.Text = problem ?? "";
         _problem.Visibility = problem == null ? Visibility.Collapsed : Visibility.Visible;
 
-        var host = _manager.LanAddress ?? "this PC's address";
-        _addressText = instance.Port == Ports.Default ? host : $"{host}:{instance.Port}";
+        var host = instance.Usb?.Address ?? _manager.LanAddress ?? "this PC's address";
+        _addressText = Network.WithPort(host, instance.Port);
         _address.Text = _addressText;
+
+        if (instance.Usb is { } usb) {
+            var state = usb.State switch {
+                UsbState.Connected => "device connected",
+                UsbState.NotAnswering => "the device does not answer",
+                UsbState.Checking => "finding out the device's network…",
+                _ => "not plugged in, or USB tethering is off"
+            };
+            _usb.Text = $"Only through USB ({usb.AdapterName}) · {state}";
+            if (usb.State == UsbState.NotAnswering) _usb.Foreground = Ui.ProblemBrush;
+            else _usb.ClearValue(TextBlock.ForegroundProperty);
+            _usb.Visibility = Visibility.Visible;
+        }
+        else {
+            _usb.Visibility = Visibility.Collapsed;
+        }
 
         _autoStart.IsChecked = instance.AutoStart;
 
@@ -140,7 +158,10 @@ internal sealed class InstanceCard : Border {
         var folder = new MenuItem { Header = "Show in folder" };
         folder.Click += (_, _) => Shell.ShowInFolder(_instance.ConfigPath);
 
-        var menu = new ContextMenu { PlacementTarget = _more, Placement = PlacementMode.Bottom, Items = { log, config, folder } };
+        var usb = new MenuItem { Header = "Connect through USB…", ToolTip = "Reach this instance only through a device's USB tethering" };
+        usb.Click += (_, _) => UsbWindow.Open(_owner, _manager, _instance);
+
+        var menu = new ContextMenu { PlacementTarget = _more, Placement = PlacementMode.Bottom, Items = { usb, new Separator(), log, config, folder } };
 
         if (!_instance.IsService) {
             var remove = new MenuItem { Header = "Remove instance…" };

@@ -14,7 +14,7 @@
     <StartupObject>Houston.Program</StartupObject>
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
 
-    <Version>0.1.1</Version>
+    <Version>0.2.0</Version>
     <Product>Houston</Product>
     <Description>Runs several Apollo instances side by side, one for every streamed screen.</Description>
   </PropertyGroup>

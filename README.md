@@ -51,6 +51,26 @@ way are listed as well.
 - **Exiting Houston** leaves the instances running; the next Houston takes them over.
 - **Remove instance** deletes its configuration, app list, log and pairings.
 
+### Connecting through USB
+
+A device can stream over a USB cable instead of Wi-Fi: connect it and turn on USB tethering on it
+(Android: Settings → Network → Hotspot & tethering). Then, on the instance's card, **⋯ → Connect
+through USB…** and choose the device's network adapter. Houston then:
+
+- **keeps the PC's address on that cable fixed.** The device gives the PC a different address every
+  time tethering is turned on; Houston sets the one it got as a fixed address, without a gateway, so
+  the address added in Artemis stays valid and the PC's internet does not go through the device.
+- **closes the instance's ports on every other address** (two firewall rules, group "Houston").
+  Artemis tries the Wi-Fi address it finds on its own first and uses it whenever it answers; once it
+  does not, Artemis goes to the address added by hand.
+- **watches the device.** Should it stop answering while plugged in, Houston asks it for an address
+  again: if it moved its tethering to another network, Houston takes the new address and the card
+  says to add the PC again in Artemis.
+
+In Artemis, add the PC by the address the card shows (it adds to the PC already paired, no new PIN
+needed). Choosing **Any network** again gives the adapter back to the device's addressing and
+removes the firewall rules.
+
 ## How it works
 
 - **SYSTEM rights.** Apollo needs to run as SYSTEM in the user's session to capture UAC prompts and
