@@ -774,6 +774,12 @@ internal sealed class InstanceManager : IDisposable {
             return;
         }
 
+        if (adapter.Index == null) {
+            // only just plugged in: Windows has not bound IPv4 to it yet, nor applied its fixed address
+            _usbStates[id] = UsbState.Checking;
+            return;
+        }
+
         if (adapter.Dhcp) {
             // Windows took the address from the device again; keep ours if the network is the same
             if (adapter.Address == null || adapter.Device == null) {
