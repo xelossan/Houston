@@ -166,10 +166,10 @@ internal sealed class InstanceCard : Border {
         if (!_instance.IsService) {
             var remove = new MenuItem { Header = "Remove instance…" };
             remove.Click += async (_, _) => {
-                if (!ConfirmDialog.Ask(_owner, $"Remove {_instance.Name}?",
+                if (!Dialog.Ask($"Remove {_instance.Name}?",
                         $"The instance is stopped and its files are deleted: {_instance.FileName}, its app list, its log, and its pairings. " +
                         "Devices paired with it would have to be paired again, were it added back.",
-                        "Remove")) return;
+                        "Remove", owner: _owner)) return;
 
                 await Guard(() => _manager.Remove(_instance));
             };
@@ -181,14 +181,14 @@ internal sealed class InstanceCard : Border {
         return menu;
     }
 
-    private static async Task Guard(Func<Task> action)
+    private async Task Guard(Func<Task> action)
     {
         try {
             await action();
         }
         catch (Exception e) {
             Log.Write("An instance action failed", e);
-            MessageBox.Show(e.Message, "Houston", MessageBoxButton.OK, MessageBoxImage.Error);
+            Dialog.Show("Something went wrong", e.Message, _owner);
         }
     }
 }

@@ -195,16 +195,13 @@ internal sealed class InstancesFlyout : Window {
         NativeMethods.DwmSetWindowAttribute(Handle, NativeMethods.DWMWA_CLOAK, ref value, sizeof(int));
     }
 
-    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-    private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int size);
-
     private static bool IsShellTray(IntPtr hwnd)
     {
         // nothing has the focus for a moment while it passes between windows
         if (hwnd == IntPtr.Zero) return true;
 
         var name = new StringBuilder(64);
-        GetClassName(hwnd, name, name.Capacity);
+        NativeMethods.GetClassName(hwnd, name, name.Capacity);
         return ShellTrayClasses.Contains(name.ToString());
     }
 
